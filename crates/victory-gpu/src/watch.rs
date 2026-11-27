@@ -2618,11 +2618,40 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// A direct read pins the virtual addresses it will read. A mapping change
+/// announces the whole extent it can temporarily remove before waiting for
+/// its readers, so new reads cannot starve it. Disjoint reads can proceed.
+struct Mapping {
+    changing: Option<std::ops::Range<usize>>,
+    readers: Vec<std::ops::Range<usize>>,
+}
+
+static MAPPING: Mutex<Mapping> = Mutex::new(Mapping {
+    changing: None,
+    readers: Vec::new(),
+});
+static WRITER: Mutex<()> = Mutex::new(());
+static MAPPING_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+const ALL_MEMORY: std::ops::Range<usize> = 0..usize::MAX;
+
+fn overlaps_range(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
+    a.start.max(b.start) < a.end.min(b.end)
+}
+
+impl Mapping {
+    fn changing(&self, range: &std::ops::Range<usize>) -> bool {
+        self.changing.as_ref().is_some_and(|w| overlaps_range(w, range))
+    }
+
+    fn pin(&mut self, range: std::ops::Range<usize>) -> Reading {
+        self.readers.push(range.clone());
+        Reading(range)
+    }
+}
 
 /// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+/// ([`title_memory_remapping`] / [`title_memory_remapping_range`]).
+pub struct Remapping(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -2631,6 +2660,8 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MAPPING.lock().unwrap_or_else(|e| e.into_inner()).changing = None;
+        MAPPING_CHANGED.notify_all();
     }
 }
 
@@ -2765,10 +2796,14 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 
 
 /// The runtime is about to map, unmap or move physical pages of title
-/// memory: until what it returns is dropped, no read of title memory in
-/// place is under way and none begins ([`title_memory_reading`]). Taken
-/// around the whole change, the unmapping and the mapping again.
+/// memory whose extent is unknown.
 pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_range(ALL_MEMORY)
+}
+
+/// Protects every address that can be unmapped during a mapping change,
+/// including whole old views that Windows temporarily removes.
+pub fn title_memory_remapping_range(range: std::ops::Range<usize>) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -2779,32 +2814,63 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    state.changing = Some(range.clone());
+    drop(
+        MAPPING_CHANGED
+            .wait_while(state, |s| s.readers.iter().any(|r| overlaps_range(r, &range)))
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(writer)
 }
 
-/// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+/// Keeps a direct read's virtual address range mapped.
+pub struct Reading(std::ops::Range<usize>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut state = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let i = state
+            .readers
+            .iter()
+            .position(|r| *r == self.0)
+            .expect("active mapping reader");
+        state.readers.swap_remove(i);
+        if state.changing(&self.0) {
+            MAPPING_CHANGED.notify_all();
+        }
+    }
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
-/// Not to be taken twice by one thread, nor held across anything that
-/// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    title_memory_reading_range(ALL_MEMORY)
 }
 
-/// [`title_memory_reading`] if it can be had at once: `None` while the
-/// runtime changes a mapping (or waits to), for a caller that has another
-/// way to read and would rather not wait.
+/// Pins `range` so concurrent remaps elsewhere do not block this read.
+pub fn title_memory_reading_range(range: std::ops::Range<usize>) -> Reading {
+    let mut state = MAPPING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state = MAPPING_CHANGED
+        .wait_while(state, |s| s.changing(&range))
+        .unwrap_or_else(|e| e.into_inner());
+    state.pin(range)
+}
+
+/// [`title_memory_reading`] if it can be had at once.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
+    title_memory_reading_now_range(ALL_MEMORY)
+}
+
+/// [`title_memory_reading_range`] if `range` is not currently remapping.
+pub fn title_memory_reading_now_range(range: std::ops::Range<usize>) -> Option<Reading> {
+    let mut state = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    (!state.changing(&range)).then(|| state.pin(range))
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,

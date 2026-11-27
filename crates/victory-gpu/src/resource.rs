@@ -1831,6 +1831,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+fn default_targets_room_mb(vram_budget: Option<u64>) -> u64 {
+    const TWELVE_GIB: u64 = 12 << 30;
+    match vram_budget {
+        Some(budget) if budget <= TWELVE_GIB => 2560,
+        _ => 3072,
+    }
+}
+
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
 /// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
@@ -1863,10 +1872,12 @@ pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+        let default_mb = default_targets_room_mb(budget);
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(default_mb << 20, |mb| mb.min(8192) << 20)
     });
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
@@ -4847,6 +4858,16 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+    }
+
+    #[test]
+    fn targets_room_default_scales_with_vram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_targets_room_mb(None), 3072);
+        assert_eq!(default_targets_room_mb(Some(8 * GIB)), 2560);
+        assert_eq!(default_targets_room_mb(Some(12 * GIB)), 2560);
+        assert_eq!(default_targets_room_mb(Some(16 * GIB)), 3072);
+        assert_eq!(default_targets_room_mb(Some(24 * GIB)), 3072);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

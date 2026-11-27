@@ -940,6 +940,25 @@ fn stale_rule() -> Rule {
 /// written. The range is kept for the next texture pass
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
+fn record_remap(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64, limit: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    if let Some(last) = ranges.last_mut()
+        && last.0 <= end && start <= last.1
+    {
+        last.0 = last.0.min(start);
+        last.1 = last.1.max(end);
+    } else if ranges.len() >= limit {
+        ranges.clear();
+        ranges.push((0, u64::MAX));
+        return true;
+    } else {
+        ranges.push((start, end));
+    }
+    false
+}
+
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
@@ -950,20 +969,9 @@ pub(crate) fn remapped(at: usize, len: usize) {
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    if record_remap(&mut ranges, start, end, MOST) {
+        STALE[2].fetch_add(1, Relaxed);
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1323,19 +1331,36 @@ impl Due {
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        // Looks again and first looks in turns (sley a4b912b): served all
+        // first, a backlog of textures whose memory is not mapped yet (or
+        // only partly) took the whole pass while the shot's fresh ones
+        // waited. Among first looks, the newest and the oldest write in
+        // turns.
+        let count = max.min(again.len() + fresh.len());
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(count);
+        let mut known: Vec<Option<Checked>> = Vec::with_capacity(count);
+        let mut again = again.into_iter();
         let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let (mut retry, mut newest) = (true, true);
+        while order.len() < count {
+            if again.len() != 0 && (retry || new >= old) {
+                let (_, index, write, checked) = again.next().expect("a look again left");
+                order.push((index, write));
+                known.push(checked);
+            } else {
+                let at = if newest {
+                    new += 1;
+                    new - 1
+                } else {
+                    old -= 1;
+                    old
+                };
+                order.push((fresh[at].1, fresh[at].2));
+                known.push(None);
+                newest = !newest;
             }
+            retry = !retry;
         }
-        order.truncate(max);
-        known.resize(order.len(), None);
         (order, known)
     }
 }

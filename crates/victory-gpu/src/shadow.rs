@@ -307,17 +307,46 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
+/// Compute the bytes of VRAM reserved for future card copies of title buffers.
+/// Before the world-entry burst (`used < 512 MiB`), reserves up to `cap_mb`
+/// (default 512 MiB); once the burst has landed (`used >= 512 MiB`) and the
+/// user has not set `VICTORY_CARD_ROOM_KEPT_MB` explicitly, trims the reserve
+/// cap to 128 MiB so high `CARD_BUFFERS_MB` ceilings do not permanently strand
+/// free VRAM away from textures on 12 GB cards.
+fn card_room_kept_bytes(limit: u64, used: u64, refused: u64, cap_mb: u64, explicit_cap: bool) -> u64 {
+    const BURST_DONE: u64 = 512 << 20;
+    const POST_BURST_CAP_MB: u64 = 128;
+    let kept = limit.saturating_sub(used.saturating_add(refused));
+    let cap = if !explicit_cap && used >= BURST_DONE {
+        cap_mb.min(POST_BURST_CAP_MB)
+    } else {
+        cap_mb
+    };
+    match cap {
+        0 => kept,
+        mb => kept.min(mb << 20),
+    }
+}
+
 pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
-    // Not more than such copies came to in any session, whatever they may
-    // come to: on a card of 24 GB a quarter of its budget was kept for them,
-    // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
-    // no texture was made any more with 5 GB of the card free (session
-    // play-1125-0127: 1,453 passes refused, the ground and people black).
+    static CAP: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    let &(cap_mb, explicit) = CAP.get_or_init(|| {
+        match std::env::var("VICTORY_CARD_ROOM_KEPT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(mb) => (mb, true),
+            None => (512, false),
+        }
+    });
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    card_room_kept_bytes(
+        card_limits().1.min(SEEN),
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_REFUSED[1].load(Ordering::Relaxed),
+        cap_mb,
+        explicit,
+    )
 }
 
 /// The copies in the card's memory.

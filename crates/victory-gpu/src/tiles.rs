@@ -150,8 +150,9 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+/// heap is made when no heap has that many free and `allow_new_heap` is true;
+/// when false, free tiles in existing heaps are still reused (0 new VRAM).
+fn take(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
@@ -160,6 +161,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            if !allow_new_heap {
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -376,9 +380,17 @@ impl Tiled {
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
-        // The levels the card itself writes are few and are not kept
-        // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // Reuse already-allocated free pool tiles even when `!room` (0 new VRAM),
+        // only gating new heap creation on `room` (and always allowing `card` levels).
+        let changed = self.give_locked(
+            &mut given,
+            queue,
+            device,
+            texture,
+            named,
+            named,
+            if room { named } else { card },
+        );
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -414,6 +426,7 @@ impl Tiled {
             device,
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
+            levels,
             levels,
         );
         // Only levels that actually received tiles (or already had them) saw
@@ -504,9 +517,10 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, may)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
@@ -515,22 +529,25 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        allow_new_heap_for: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let may_grow = |level: u32| level < 32 && allow_new_heap_for & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
-        // (subresource, tiles, the level if it has tiles of its own) to map now.
-        let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
+        // (subresource, tiles, the level if it has tiles of its own, allow_new_heap) to map now.
+        let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
         for level in 0..first_packed {
             if !given.levels[level as usize] && now(level) {
-                wanted.push((level, self.standard[level as usize], Some(level as usize)));
+                wanted.push((level, self.standard[level as usize], Some(level as usize), may_grow(level)));
             }
         }
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
-            wanted.push((first_packed, self.packed, None));
+            let grow = (first_packed..self.levels).any(|l| now(l) && may_grow(l));
+            wanted.push((first_packed, self.packed, None, grow));
         }
-        for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+        for (subresource, tiles, level, allow_new_heap) in wanted {
+            let Some((heap, index, runs)) = take(device, tiles, allow_new_heap) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
@@ -1247,7 +1264,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true).expect("a tile")).collect();
         give_back(singles[0].1, &singles[0].2);
         give_back(singles[2].1, &singles[2].2);
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
@@ -1474,7 +1491,7 @@ void look() {
 
     #[test]
     fn floor_saturates_instead_of_wrapping() {
-        assert_eq!(parse_floor(None), 1 << 20);
+        assert_eq!(parse_floor(None), 256 << 10);
         assert_eq!(parse_floor(Some("0")), 64 << 10);
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
