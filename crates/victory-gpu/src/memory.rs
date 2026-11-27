@@ -103,9 +103,13 @@ const BUILT: u64 = 4 << 20;
 const BACK: u64 = 256 << 10;
 /// Pages taken from the faults, of one frame and in all, at most: a ray in a
 /// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
+/// pages there are in the first seconds (run light-4). 2,048 in all was used
+/// up ~50 s into Jason's House, after which 260-310 pages a frame of the
+/// title's own committed memory read zeros (run ph-final2-3); with 16,384
+/// and the pages asked for again ([`faults_confirm`]) 6,131 were taken in
+/// eight minutes and none of the title's was left out (run ph-fb1-big16k).
 const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
+const FAULTS_ALL: usize = 16384;
 
 /// Pages taken from the faults in all (`VICTORY_BVH_FAULTS_ALL=<n>`; unset:
 /// [`FAULTS_ALL`]). With ray tracing the bound is met in the first minute
@@ -116,6 +120,16 @@ fn faults_all() -> usize {
     *N.get_or_init(|| {
         std::env::var("VICTORY_BVH_FAULTS_ALL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(FAULTS_ALL)
     })
+}
+/// A page from the faults is taken once it was asked for again within so
+/// many frames ([`faults_confirm`]).
+const CONFIRM: u64 = 16;
+
+/// Whether a page from the faults is taken only once it was asked for in a
+/// second frame (`VICTORY_BVH_FAULTS_CONFIRM=0`: at the first).
+fn faults_confirm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULTS_CONFIRM").is_none_or(|v| v != "0"))
 }
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
@@ -182,6 +196,8 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
+    /// Pages from the faults asked for once so far: the frame they were.
+    waiting: HashMap<u64, u64>,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -218,6 +234,8 @@ struct Stats {
     /// pages taken from faults, and the different pages faulted.
     left: u64,
     distinct: std::collections::HashSet<u64>,
+    /// Pages from the faults put off until they are asked for again.
+    waiting: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -265,6 +283,7 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            waiting: HashMap::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -691,12 +710,34 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         let all = faults_all();
+        let confirm = faults_confirm();
+        if self.waiting.len() > 1 << 16 {
+            let frame = self.frame;
+            self.waiting.retain(|_, f| frame.saturating_sub(*f) <= CONFIRM);
+        }
         for &page in &pages {
             self.stats.distinct.insert(page);
             if self.copy_of(page).is_some() {
                 continue;
             }
             if made < FAULTS && self.faulted < all {
+                // A page asked for in one frame only is a stray pointer's
+                // more often than not (a burst of junk at a scene change took
+                // 5,700 pages in ten seconds, run ph-fa1-faults); a structure
+                // a walker needs is asked for again every frame.
+                if confirm {
+                    match self.waiting.get(&page) {
+                        Some(&f) if f != self.frame && self.frame.saturating_sub(f) <= CONFIRM => {
+                            self.waiting.remove(&page);
+                        }
+                        Some(&f) if f == self.frame => continue,
+                        _ => {
+                            self.waiting.insert(page, self.frame);
+                            self.stats.waiting += 1;
+                            continue;
+                        }
+                    }
+                }
                 if self.map(page) {
                     made += 1;
                     self.faulted += 1;
@@ -805,7 +846,8 @@ impl Memory {
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
-             since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds ({} in all)",
+             since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds ({} in all), \
+             {:.1} a frame put off until asked for again ({} waiting)",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -830,7 +872,9 @@ impl Memory {
             self.faulted,
             s.distinct.len(),
             s.left as f64 / frames,
-            faults_all()
+            faults_all(),
+            s.waiting as f64 / frames,
+            self.waiting.len()
         );
         self.stats.from = Some((now, self.frame));
     }
