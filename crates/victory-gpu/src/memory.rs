@@ -1336,7 +1336,8 @@ mod dump {
                     let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
-                tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
+                let extras = self.dump_outside(folder, &copies);
+                tracing::info!(arenas = copies.len(), extras, "title memory by address: the arenas are written out");
                 return;
             }
             if self.dump.done || !folder.join("go").exists() {
@@ -1359,6 +1360,60 @@ mod dump {
                 copies.push((to, data as usize));
             }
             self.dump.due = Some((self.frame + 12, copies));
+        }
+
+        /// The bottom levels the walked top levels' instances name that lie
+        /// outside the arenas (in title buffers): each one's header and nodes
+        /// as title memory holds them, into `outside.bin`, with `outside.txt`
+        /// (address, offset in the file, length) beside it. How many.
+        fn dump_outside(&self, folder: &std::path::Path, copies: &[(ID3D12Resource, usize)]) -> usize {
+            // A dword as the arena copies hold it.
+            let word = |at: u64| -> Option<u32> {
+                let held = self.pages.get(&(at / PAGE))?;
+                let arena = self.arenas.iter().position(|a| a.0 == held.copy)?;
+                let data = copies.get(arena)?.1;
+                let off = held.at - self.arenas[arena].1 + (at % PAGE) as usize;
+                // SAFETY: a mapping of an arena's bytes, inside it.
+                (off + 4 <= ARENA as usize).then(|| unsafe { (data as *const u8).add(off).cast::<u32>().read_unaligned() })
+            };
+            let mut bases = std::collections::BTreeSet::new();
+            for &t in &self.dump.walked {
+                let (Some(count), Some(at)) = (word(t + 12), word(t + 52)) else { continue };
+                for i in 0..u64::from(count.min(200_000)) {
+                    let node = t + u64::from(at) + i * 128;
+                    if let Some(w15) = word(node + 60) {
+                        let base = u64::from(w15) << 8;
+                        if base != 0 && !self.pages.contains_key(&(base / PAGE)) {
+                            bases.insert(base);
+                        }
+                    }
+                }
+            }
+            let (mut index, mut bytes) = (String::new(), Vec::new());
+            for &base in &bases {
+                let mut header = [0u8; 64];
+                if !crate::host::read_into(base as *const u8, &mut header) {
+                    index += &format!("{base:#x} unreadable\n");
+                    continue;
+                }
+                let d = |k: usize| u32::from_le_bytes(header[4 * k..4 * k + 4].try_into().unwrap_or_default());
+                // Version 6 headers: their nodes (64 bytes each, one more than counted).
+                let len = if d(0) & 0xFFFF == 6 { (u64::from(d(1)) + 1) * 64 } else { 64 };
+                let len = len.min(32 << 20) as usize;
+                let mut data = vec![0u8; len];
+                if !crate::host::read_into(base as *const u8, &mut data) {
+                    data.truncate(64);
+                    data.copy_from_slice(&header);
+                }
+                index += &format!("{base:#x} {:#x} {:#x}\n", bytes.len(), data.len());
+                bytes.extend_from_slice(&data);
+                if bytes.len() > 2 << 30 {
+                    break;
+                }
+            }
+            let _ = std::fs::write(folder.join("outside.txt"), index);
+            let _ = std::fs::write(folder.join("outside.bin"), &bytes);
+            bases.len()
         }
     }
 }
