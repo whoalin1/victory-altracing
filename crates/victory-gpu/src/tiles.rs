@@ -108,7 +108,7 @@ pub(crate) fn wanted() -> bool {
 fn parse_floor(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
+        .map_or(256 << 10, |kb| kb.max(64).saturating_mul(1024))
 }
 
 /// The bytes from which a texture is made this way: a megabyte, or

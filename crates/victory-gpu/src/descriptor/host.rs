@@ -163,7 +163,7 @@ pub(crate) struct HostHeap {
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
-    away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    away: Mutex<crate::fxhash::FxHashMap<u32, (u64, u64)>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -173,9 +173,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Where the search for free dynamic slots starts, and L1 bitmask of taken
+    /// slots (by lists not yet reset).
+    next: Mutex<(u32, DynamicBits)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1774,7 +1774,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1943,18 +1943,206 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// sets the most). 2^18 ran out in the title's bigger places (session
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
+/// L1-resident bitmask tracking taken dynamic descriptor slots (`DYNAMIC` bits
+/// = 32 KiB instead of 256 KiB `Vec<bool>`), scanning 64 slots per word.
+struct DynamicBits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl DynamicBits {
+    fn new(len: usize) -> Self {
+        Self { words: vec![0u64; len.div_ceil(64)], len }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn get(&self, index: usize) -> Option<bool> {
+        (index < self.len).then(|| (self.words[index >> 6] & (1u64 << (index & 63))) != 0)
+    }
+
+    fn take_run(&mut self, first: usize, n: usize) {
+        let mut i = first;
+        let end = first + n;
+        while i < end {
+            let wi = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            self.words[wi] |= mask;
+            i += take;
+        }
+    }
+
+    fn release_run(&mut self, first: usize, end: usize) -> u32 {
+        let mut i = first;
+        let end = end.min(self.len);
+        let mut given = 0u32;
+        while i < end {
+            let wi = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            let w = &mut self.words[wi];
+            given += (*w & mask).count_ones();
+            *w &= !mask;
+            i += take;
+        }
+        given
+    }
+
+    fn find_in(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        if end < start + n {
+            return None;
+        }
+        let mut run = 0usize;
+        let mut pos = start;
+        while pos < end {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let avail = (64 - bit).min(end - pos);
+            let w = self.words[wi] >> bit;
+            if w == 0 {
+                let need = n - run;
+                if avail >= need {
+                    return Some(pos + need - n);
+                }
+                run += avail;
+                pos += avail;
+                continue;
+            }
+            if avail == 64 && w == u64::MAX {
+                run = 0;
+                pos += 64;
+                continue;
+            }
+            let mut rem = avail;
+            let mut cur_w = w;
+            let mut cur_pos = pos;
+            while rem > 0 {
+                let zeros = (cur_w.trailing_zeros() as usize).min(rem);
+                if zeros > 0 {
+                    let need = n - run;
+                    if zeros >= need {
+                        return Some(cur_pos + need - n);
+                    }
+                    run += zeros;
+                    cur_pos += zeros;
+                    rem -= zeros;
+                    if rem == 0 {
+                        break;
+                    }
+                    cur_w >>= zeros;
+                }
+                let ones = (cur_w.trailing_ones() as usize).min(rem);
+                run = 0;
+                cur_pos += ones;
+                rem -= ones;
+                if ones < 64 {
+                    cur_w >>= ones;
+                } else {
+                    cur_w = 0;
+                }
+            }
+            pos = cur_pos;
+        }
+        None
+    }
+
+    fn find_run(&self, cursor: usize, n: usize) -> Option<usize> {
+        if let Some(at) = self.find_in(cursor, self.len, n) {
+            return Some(at);
+        }
+        if cursor == 0 {
+            return None;
+        }
+        let prefix_end = (cursor + n - 1).min(self.len);
+        self.find_in(0, prefix_end, n)
+    }
+}
+
+fn parse_dynamic_slots(count: u32, null: u32, asked: Option<u32>) -> u32 {
+    if null < PORTABLE_VIEWS {
+        return match asked {
+            Some(asked) => asked.clamp(DYNAMIC, (null / 2).max(DYNAMIC)),
+            None => DYNAMIC,
+        };
+    }
+    let most = asked.unwrap_or(DYNAMIC << 2);
+    null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+    parse_dynamic_slots(count, null, asked)
+}
+
+#[cfg(test)]
+mod dynamic_bits_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_slots_on_capped_1m_heap() {
+        let null = PORTABLE_VIEWS - 1;
+        assert_eq!(parse_dynamic_slots(1_245_184, null, None), DYNAMIC);
+        assert_eq!(parse_dynamic_slots(1_245_184, null, Some(300_000)), 300_000);
+        assert_eq!(parse_dynamic_slots(1_245_184, null, Some(900_000)), null / 2);
+        assert_eq!(parse_dynamic_slots(1_245_184, null, Some(1024)), DYNAMIC);
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+
+    #[test]
+    fn dynamic_bits_matches_vec_bool() {
+        let len = 300usize;
+        let mut bits = DynamicBits::new(len);
+        let mut ref_taken = vec![false; len];
+        let find_ref = |taken: &[bool], cursor: usize, n: usize| -> Option<usize> {
+            let prefix_end = if cursor == 0 { 0 } else { (cursor + n - 1).min(taken.len()) };
+            for (base, slots) in [(cursor, &taken[cursor..]), (0, &taken[..prefix_end])] {
+                let mut run = 0;
+                for (offset, &used) in slots.iter().enumerate() {
+                    run = if used { 0 } else { run + 1 };
+                    if run == n {
+                        return Some(base + offset + 1 - n);
+                    }
+                }
+            }
+            None
+        };
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as usize) % n
+        };
+        let mut cursor = 0usize;
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        for _ in 0..1000 {
+            if !held.is_empty() && rnd(3) == 0 {
+                let idx = rnd(held.len());
+                let (first, n) = held.swap_remove(idx);
+                let g1 = bits.release_run(first, first + n);
+                let g2 = ref_taken[first..first + n].iter().filter(|&&b| b).count() as u32;
+                ref_taken[first..first + n].fill(false);
+                assert_eq!(g1, g2);
+            } else {
+                let n = [1, 2, 3, 7, 16, 63, 64, 65, 90][rnd(9)];
+                let a = bits.find_run(cursor, n);
+                let b = find_ref(&ref_taken, cursor, n);
+                assert_eq!(a, b, "cursor={cursor} n={n}");
+                if let Some(first) = a {
+                    bits.take_run(first, n);
+                    ref_taken[first..first + n].fill(true);
+                    cursor = (first + n) % len;
+                    held.push((first, n));
+                }
+            }
+        }
+    }
 }
 
 impl HostHeap {
@@ -2068,7 +2256,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2251,27 +2439,8 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = enough.then(|| taken.find_run(*next as usize, n)).flatten();
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2288,7 +2457,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.take_run(first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
@@ -3435,11 +3604,10 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if (at as usize) < end {
+            let given = guard.1.release_run(at as usize, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 

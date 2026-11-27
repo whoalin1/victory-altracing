@@ -568,7 +568,7 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN: Mutex<Option<crate::fxhash::FxHashSet<usize>>> = Mutex::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -698,11 +698,30 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed.
+/// On x86/x86_64 with AVX2, dispatches to a 4x256-bit (128 bytes/step) SIMD
+/// path running at memory bandwidth; falls back to four-lane scalar folded
+/// multiplications for short inputs or non-AVX2 CPUs. Only ever compared with
+/// digests computed in the same run.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if bytes.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime AVX2 detection succeeded above.
+        return unsafe { digest_avx2(bytes) };
+    }
+    digest_scalar(bytes)
+}
+
+#[inline(always)]
+fn digest_mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -744,6 +763,144 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
     Digest(u128::from(low) << 64 | u128::from(high))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn digest_avx2(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    const K0: u64 = 0x9E37_79B1_85EB_CA87;
+    const K1: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const K2: u64 = 0x1656_67B1_9E37_79F9;
+    const K3: u64 = 0x85EB_CA77_C2B2_AE63;
+
+    let len = bytes.len() as u64;
+    let mut rem = bytes.len();
+    // SAFETY: AVX2 is enabled on this function and pointer bounds are checked by `rem >= 128`.
+    let (s0, s1, s2, s3) = unsafe {
+        let m_lo0 = _mm256_set_epi64x(0x85EB_CA77, 0x1656_67B1, 0xC2B2_AE3D, 0x9E37_79B1);
+        let m_hi0 = _mm256_set_epi64x(0xC2B2_AE63, 0x9E37_79F9, 0x27D4_EB4F, 0x85EB_CA87);
+        let m_lo1 = _mm256_set_epi64x(0x27D4_EB2F, 0xFF51_AFD7, 0xC4CE_B9FE, 0x94D0_49BB);
+        let m_hi1 = _mm256_set_epi64x(0x1656_67C5, 0xED55_8CCD, 0x1A85_EC53, 0x1331_11EB);
+
+        let mut v0 = _mm256_set_epi64x(K3 as i64, K2 as i64, K1 as i64, (K0 ^ len) as i64);
+        let mut v1 = _mm256_set_epi64x(K0 as i64, K3 as i64, K2 as i64, K1 as i64);
+        let mut v2 = _mm256_set_epi64x(K1 as i64, K0 as i64, K3 as i64, K2 as i64);
+        let mut v3 = _mm256_set_epi64x(K2 as i64, K1 as i64, K0 as i64, K3 as i64);
+
+        let mut ptr = bytes.as_ptr();
+        while rem >= 128 {
+            let d0 = _mm256_loadu_si256(ptr.cast());
+            let d1 = _mm256_loadu_si256(ptr.add(32).cast());
+            let d2 = _mm256_loadu_si256(ptr.add(64).cast());
+            let d3 = _mm256_loadu_si256(ptr.add(96).cast());
+
+            let t0 = _mm256_add_epi64(v0, d0);
+            let p0a = _mm256_mul_epu32(t0, m_lo0);
+            let p0b = _mm256_mul_epu32(_mm256_srli_epi64(t0, 32), m_hi0);
+            v0 = _mm256_xor_si256(p0a, _mm256_shuffle_epi32(p0b, 0xB1));
+
+            let t1 = _mm256_add_epi64(v1, d1);
+            let p1a = _mm256_mul_epu32(t1, m_lo1);
+            let p1b = _mm256_mul_epu32(_mm256_srli_epi64(t1, 32), m_hi1);
+            v1 = _mm256_xor_si256(p1a, _mm256_shuffle_epi32(p1b, 0xB1));
+
+            let t2 = _mm256_add_epi64(v2, d2);
+            let p2a = _mm256_mul_epu32(t2, m_lo0);
+            let p2b = _mm256_mul_epu32(_mm256_srli_epi64(t2, 32), m_hi1);
+            v2 = _mm256_xor_si256(p2a, _mm256_shuffle_epi32(p2b, 0xB1));
+
+            let t3 = _mm256_add_epi64(v3, d3);
+            let p3a = _mm256_mul_epu32(t3, m_lo1);
+            let p3b = _mm256_mul_epu32(_mm256_srli_epi64(t3, 32), m_hi0);
+            v3 = _mm256_xor_si256(p3a, _mm256_shuffle_epi32(p3b, 0xB1));
+
+            ptr = ptr.add(128);
+            rem -= 128;
+        }
+
+        let mut s0 = [0u64; 4];
+        let mut s1 = [0u64; 4];
+        let mut s2 = [0u64; 4];
+        let mut s3 = [0u64; 4];
+        _mm256_storeu_si256(s0.as_mut_ptr().cast(), v0);
+        _mm256_storeu_si256(s1.as_mut_ptr().cast(), v1);
+        _mm256_storeu_si256(s2.as_mut_ptr().cast(), v2);
+        _mm256_storeu_si256(s3.as_mut_ptr().cast(), v3);
+        (s0, s1, s2, s3)
+    };
+
+    let mut a0 = digest_mix64(s0[0]) ^ digest_mix64(s1[1]).rotate_left(13)
+        ^ digest_mix64(s2[2]).rotate_left(29) ^ digest_mix64(s3[3]).rotate_left(47);
+    let mut a1 = digest_mix64(s0[1]) ^ digest_mix64(s1[2]).rotate_left(17)
+        ^ digest_mix64(s2[3]).rotate_left(31) ^ digest_mix64(s3[0]).rotate_left(53);
+    let mut a2 = digest_mix64(s0[2]) ^ digest_mix64(s1[3]).rotate_left(19)
+        ^ digest_mix64(s2[0]).rotate_left(37) ^ digest_mix64(s3[1]).rotate_left(59);
+    let mut a3 = digest_mix64(s0[3]) ^ digest_mix64(s1[0]).rotate_left(23)
+        ^ digest_mix64(s2[1]).rotate_left(41) ^ digest_mix64(s3[2]).rotate_left(61);
+
+    let tail128 = &bytes[bytes.len() - rem..];
+    let (chunks, tail32) = tail128.as_chunks::<32>();
+    for chunk in chunks {
+        let w = |i: usize| u64::from_le_bytes(chunk[i * 8..i * 8 + 8].try_into().unwrap());
+        a0 = a0.wrapping_add(w(0)).wrapping_mul(K0).rotate_left(31);
+        a1 = a1.wrapping_add(w(1)).wrapping_mul(K1).rotate_left(29);
+        a2 = a2.wrapping_add(w(2)).wrapping_mul(K2).rotate_left(33);
+        a3 = a3.wrapping_add(w(3)).wrapping_mul(K3).rotate_left(27);
+    }
+    let (words, tail) = tail32.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let w = u64::from_le_bytes(*word);
+        match i {
+            0 => a0 = a0.wrapping_add(w).wrapping_mul(K0).rotate_left(31),
+            1 => a1 = a1.wrapping_add(w).wrapping_mul(K1).rotate_left(29),
+            _ => a2 = a2.wrapping_add(w).wrapping_mul(K2).rotate_left(33),
+        }
+    }
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..tail.len()].copy_from_slice(tail);
+        a3 = a3.wrapping_add(u64::from_le_bytes(buf)).wrapping_mul(K3).rotate_left(27);
+    }
+    let lo = digest_mix64(a0 ^ a2.rotate_left(17) ^ len.wrapping_mul(K1));
+    let hi = digest_mix64(a1 ^ a3.rotate_left(23) ^ lo.wrapping_mul(K2));
+    Digest(u128::from(lo) << 64 | u128::from(hi))
+}
+
+#[cfg(test)]
+mod digest_avx2_tests {
+    use super::*;
+
+    #[test]
+    fn digest_detects_single_bit_tail_and_order_changes() {
+        let mut data: Vec<u8> = (0..4099).map(|i| (i * 37 + 13) as u8).collect();
+        let base = digest(&data);
+        assert_eq!(base, digest(&data));
+        for pos in [0, 3, 4, 7, 8, 31, 32, 63, 64, 95, 96, 127, 128, 1024, 4088, 4095, 4096, 4098] {
+            data[pos] ^= 1;
+            assert_ne!(digest(&data), base, "missed bit flip at {pos}");
+            data[pos] ^= 1;
+        }
+        for (a, b) in [(0, 8), (0, 32), (0, 128), (32, 64), (128, 256)] {
+            data.swap(a, b);
+            assert_ne!(digest(&data), base, "missed swap ({a}, {b})");
+            data.swap(a, b);
+        }
+        assert_ne!(digest(&data[..4098]), base, "missed a length change");
+        for n in [0, 1, 7, 31, 32, 64, 127, 128, 129] {
+            let sub = &data[..n];
+            assert_eq!(digest(sub), digest(sub));
+            if n > 0 {
+                let mut flipped = sub.to_vec();
+                flipped[n - 1] ^= 0x80;
+                assert_ne!(digest(&flipped), digest(sub), "missed flip at tail for n={n}");
+            }
+        }
+    }
 }
 
 /// See [`digest`].
