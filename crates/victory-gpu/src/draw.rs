@@ -1750,6 +1750,8 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::memory::probe_builder(self.pipeline as This, &addresses, &written, &constants, t.threads);
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 

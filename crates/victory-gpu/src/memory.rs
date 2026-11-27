@@ -793,6 +793,53 @@ impl Memory {
     }
 }
 
+/// `VICTORY_BVH_PROBE=<hash>,<hash>`: the first 24 dispatches of those
+/// programs log their root views (whether in a title buffer, and the first
+/// 32 dwords title memory has there) and root constants (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probe_builder(pipeline: crate::object::This, addresses: &[u64], written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_BVH_PROBE").map(|v| v.split([',', ';']).map(|s| s.trim().to_owned()).collect()).unwrap_or_default()
+    });
+    if list.is_empty() {
+        return;
+    }
+    let Some(hash) = crate::pipeline::first_hash(pipeline) else { return };
+    if !list.contains(&hash) {
+        return;
+    }
+    static SAID: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let n = said.get_or_insert_with(HashMap::new).entry(hash.clone()).or_insert(0);
+        *n += 1;
+        if *n > 24 {
+            return;
+        }
+    }
+    let mut text = format!("bvh probe {hash} frame {} threads {threads:?} constants {:x?}", crate::frame::current(), &constants[..constants.len().min(24)]);
+    for &at in addresses {
+        let buffer = crate::shadow::in_buffer(at, 1);
+        let mut words = [0u32; 32];
+        if at >= 1 << 32 {
+            crate::host::copy_mapped(words.as_mut_ptr().cast(), at as *const u8, 128, false);
+        }
+        text += &format!(" | view {at:#x}{} buffer {buffer:x?} words {words:x?}", if written.contains(&at) { " (written)" } else { "" });
+    }
+    for i in 0..constants.len().saturating_sub(1) {
+        let (lo, hi) = (constants[i], constants[i + 1]);
+        if (1..=0x1f).contains(&hi) && lo >= 0x1_0000 {
+            let at = u64::from(lo) | u64::from(hi) << 32;
+            let mut words = [0u32; 64];
+            crate::host::copy_mapped(words.as_mut_ptr().cast(), at as *const u8, 256, false);
+            let buffer = crate::shadow::in_buffer(at, 1);
+            text += &format!(" | constant {i} {at:#x} buffer {buffer:x?} words {words:x?}");
+        }
+    }
+    tracing::info!("{text}");
+}
+
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
 

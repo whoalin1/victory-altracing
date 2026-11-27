@@ -307,6 +307,12 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// The hash of the first shader of the title's pipeline `this` (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn first_hash(this: This) -> Option<String> {
+    (!this.is_null()).then(|| pipeline(this).shaders.first().map(|s| s.hash.clone())).flatten()
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
