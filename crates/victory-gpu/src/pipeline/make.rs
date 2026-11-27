@@ -36,6 +36,11 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// It shades ray-tracing hits ([`shades_hits`]): made after the other
+    /// requested pipelines, by at most half the workers.
+    hits: bool,
+    /// A worker is making it as one of [`HITS_ACTIVE`].
+    hit_now: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -126,6 +131,36 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// Whether `shaders` only shade what the console's ray-tracing structures were
+/// hit by (`CS_RaytracingResolve`, one program per material). With the builder
+/// on the title creates and binds about 1,800 such pipelines at the world's
+/// first frame; made first-in first-out they stood in front of the passes that
+/// make the picture (lighting, composite), which were dropped while the driver
+/// compiled them: blown-out or black first world frames, 1,838 pipelines still
+/// being made 150 s into the world (run ph-rt2). They wait behind every other
+/// requested pipeline and take at most half the workers ([`hits_cap`]).
+/// Order only (ScarlettPort baed49f). `VICTORY_PIPELINE_HITS_LAST=0`: in the
+/// order asked, as before.
+fn shades_hits(shaders: &[Arc<Shader>]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_HITS_LAST").is_none_or(|v| v != "0"))
+        && named(shaders, b"CS_RaytracingResolve")
+}
+
+/// How many workers may make hit-shading pipelines at once: half of them,
+/// at least one.
+fn hits_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let workers = worker_count_for(
+            std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            crate::residency::limited_host_ram(),
+        );
+        (workers / 2).max(1)
+    })
+}
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
@@ -161,7 +196,10 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let hits = shades_hits(&shaders);
         Pending {
+            hits,
+            hit_now: AtomicBool::new(false),
             screen,
             scene_input,
             left_out,
@@ -428,6 +466,10 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested pipelines that shade ray-tracing hits ([`shades_hits`]),
+    /// after the other requested ones, and how many are being made.
+    hits: VecDeque<Arc<Pending>>,
+    hits_now: usize,
 }
 
 impl Queue {
@@ -438,6 +480,8 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            hits: VecDeque::new(),
+            hits_now: 0,
         }
     }
 
@@ -455,6 +499,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.hits {
+            self.hits.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -472,7 +518,15 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.requested.pop_front();
+            if p.is_none() && self.hits_now < hits_cap() {
+                p = self.hits.pop_front();
+                if let Some(p) = &p {
+                    p.hit_now.store(true, Ordering::Relaxed);
+                    self.hits_now += 1;
+                }
+            }
+            p = p.or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -576,6 +630,11 @@ fn workers() -> bool {
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
+                            AVAILABLE.notify_all();
+                        }
+                        if p.hit_now.swap(false, Ordering::Relaxed) {
+                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            queue.hits_now -= 1;
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
