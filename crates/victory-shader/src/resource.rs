@@ -581,11 +581,24 @@ impl<'a> Tracer<'a> {
     /// Layout index and dword of the root parameter `reg` holds on entry.
     fn param_of(&self, reg: Reg) -> Option<(usize, u32)> {
         let Reg::S(code) = reg else { return None };
-        self.layout.iter().enumerate().find_map(|(i, p)| {
-            let first = self.stage.user_sgpr(p.user_data);
-            let dword = u32::from(code).checked_sub(first.into())?;
-            (dword < p.sgprs).then_some((i, dword))
-        })
+        // A geometry shader runs standalone (user data from s0) or merged with
+        // its neighbours (8 system SGPRs first), and nothing in its metadata
+        // says which: try both placements.
+        let shifts: &[i32] = match self.stage {
+            HwStage::Gs => &[0, 8],
+            _ => &[0],
+        };
+        for &shift in shifts {
+            let found = self.layout.iter().enumerate().find_map(|(i, p)| {
+                let first = i32::from(self.stage.user_sgpr(p.user_data)) + shift;
+                let dword = i32::from(code) - first;
+                (dword >= 0 && (dword as u32) < p.sgprs).then_some((i, dword as u32))
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// The SOP2 operands of `v` if an instruction with one of `names` wrote it.
@@ -987,7 +1000,12 @@ impl<'a> Tracer<'a> {
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
         let dynamic = s.dynamic.or(extra.dynamic);
-        if !self.high_half(hi, high)
+        // A table's base is a 32-bit address (its high half is zero), and an
+        // offset added to it stays inside the same 4 GiB, so the high half of
+        // such an address is not checked. Only a descriptor's own 64-bit
+        // address has a high half to match.
+        if high.is_some()
+            && !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
             return Err("an address with an untracked high half");
@@ -2518,6 +2536,51 @@ pub(crate) mod tests {
             offset,
             dynamic: None,
         }
+    }
+
+    #[test]
+    fn a_standalone_geometry_shaders_table_pointer_is_at_s0() {
+        // GS_VoxelizeGeneric: s0 = s8, s1 = s9 & 0xff, then a table read at
+        // 0xb8. The table is at s8 when the program runs standalone; its high
+        // half is a 40-bit console address, not a descriptor's zero.
+        let r = track_words(
+            &[
+                0x8701_FF09,
+                0x0000_00FF, // s_and_b32 s1, s9, 0xff
+                0xBE80_0308, // s_mov_b32 s0, s8
+                0xF400_0000,
+                0xFA00_00B8, // s_load_dword s0, s[0:1], 0xb8
+                S_ENDPGM,
+            ],
+            &[RootParam {
+                table_offset_dwords: 184,
+                base_register: 202,
+                ..param(Table, 8, 1)
+            }],
+            HwStage::Gs,
+        );
+        assert_eq!(r.scalar, [((0, 2), at(0, 0xb8))]);
+    }
+
+    #[test]
+    fn a_merged_geometry_shaders_table_pointer_is_at_s16() {
+        // The same table in a merged ES-GS: user data starts at s16, after
+        // eight system SGPRs.
+        let r = track_words(
+            &[
+                0xBE91_0380, // s_mov_b32 s17, 0
+                0xF408_0208,
+                0xFA00_0920, // s_load_dwordx4 s[8:11], s[16:17], 0x920
+                S_ENDPGM,
+            ],
+            &[RootParam {
+                table_offset_dwords: 184,
+                base_register: 202,
+                ..param(Table, 8, 1)
+            }],
+            HwStage::Gs,
+        );
+        assert_eq!(r.scalar, [((0, 1), at(0, 0x920))]);
     }
 
     #[test]

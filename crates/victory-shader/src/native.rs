@@ -151,11 +151,12 @@ pub enum HwStage {
 
 impl HwStage {
     /// The SGPR holding user-data dword `index`: merged stages (and mesh
-    /// shaders, which run as one) have 8 system SGPRs first.
+    /// shaders, which run as one) have 8 system SGPRs first. A standalone
+    /// geometry shader's user data starts at s0.
     pub fn user_sgpr(self, index: u8) -> u8 {
         match self {
-            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index + 8,
-            HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Ms => index + 8,
+            HwStage::Gs | HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
         }
     }
 }
