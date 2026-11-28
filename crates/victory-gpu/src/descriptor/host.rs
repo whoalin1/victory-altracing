@@ -276,10 +276,14 @@ struct Places {
 const AS_IS: u32 = 1 << 16;
 
 /// Whether a capped view heap places the title's slots through a table
-/// ([`Places`]; `VICTORY_VIEW_REMAP=0`: slots past what fits read null, as
-/// before).
+/// ([`Places`]): only with `VICTORY_VIEW_REMAP=1`. Off, slots past what fits
+/// read null, as before. In Jason's House on an RTX 4070 SUPER the title's
+/// highest slot is about 720,000, under the 737,855 kept one to one with the
+/// default dynamic slots; with the table on, the opening exterior came up
+/// washed out white in both runs (ph-r1-remap, ph-r2-remap), off it is right
+/// (ph-r3-remap0). Bigger places than the house may need it once that is found.
 fn view_remap_on() -> bool {
-    std::env::var_os("VICTORY_VIEW_REMAP").is_none_or(|v| v != "0")
+    std::env::var_os("VICTORY_VIEW_REMAP").is_some_and(|v| v == "1")
 }
 
 /// Since the last frame line: writes that left `placed` alone
