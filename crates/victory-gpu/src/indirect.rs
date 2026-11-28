@@ -297,6 +297,11 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
 }
 
+/// Whether `device` is an NVIDIA card's.
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x10de)
+}
+
 /// The PCI vendor of `device`'s adapter.
 fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
