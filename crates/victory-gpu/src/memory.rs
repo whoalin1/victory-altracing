@@ -121,24 +121,22 @@ fn faults_all() -> usize {
         std::env::var("VICTORY_BVH_FAULTS_ALL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(FAULTS_ALL)
     })
 }
-/// A page from the faults is taken once it was asked for again within so
-/// many frames ([`faults_confirm`]).
-const CONFIRM: u64 = 16;
-
-/// Whether a page from the faults is taken only once it was asked for in a
-/// second frame (`VICTORY_BVH_FAULTS_CONFIRM=1`; unset: at the first).
-/// Asked for again, about half the starts of Jason's House kept the bedroom
-/// without bounced light for the whole session (runs ph-r4, ph-v3, ph-A,
-/// ph-d4: Jason a silhouette, the screen probes' radiance black); taken at
-/// the first, three starts in three were lit (ph-c0a..c). Pages a walker or
-/// the builder asks for in one frame only (memory a ring of uploads moves
-/// through, structures read once) were never taken. With every submission
-/// run before the title goes on (`VICTORY_LATE_WAIT=0`) few strays are left:
-/// 2,100-4,100 pages taken in a start's first four minutes, most in the
-/// first two.
-fn faults_confirm() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULTS_CONFIRM").is_some_and(|v| v == "1"))
+/// Within how many frames a page from the faults must be asked for a second
+/// time to be taken (`VICTORY_BVH_FAULTS_CONFIRM=<frames>`); unset or 0: it
+/// is taken at the first ask. With a second ask within 16 frames (the rule
+/// before), about half the starts of Jason's House kept the bedroom without
+/// bounced light for the whole session (runs ph-r4, ph-v3, ph-A: Jason a
+/// silhouette, the screen probes' radiance black): pages the walkers ask
+/// for now and then were never taken. At the first ask, four starts in four
+/// lit the bedroom (ph-c0a..c, ph-ship-1; c0a after a dark minute). Their
+/// opening shot outside came up white or blue, as it did in two starts of
+/// four with the rule: dropped draws, not these pages
+/// ([`crate::descriptor::host`]'s `DYNAMIC_CAPPED`).
+fn faults_confirm() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_BVH_FAULTS_CONFIRM").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 0)
+    })
 }
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
@@ -722,21 +720,26 @@ impl Memory {
         let confirm = faults_confirm();
         if self.waiting.len() > 1 << 16 {
             let frame = self.frame;
-            self.waiting.retain(|_, f| frame.saturating_sub(*f) <= CONFIRM);
+            self.waiting.retain(|_, f| frame.saturating_sub(*f) <= confirm.unwrap_or(0));
         }
         for &page in &pages {
             self.stats.distinct.insert(page);
             if self.copy_of(page).is_some() {
                 continue;
             }
+            // Never the title's memory ([`Memory::possible`]): stray pointers
+            // under 4 GiB, ~900 a frame in some starts, would only churn the
+            // pages waiting.
+            if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+                continue;
+            }
             if made < FAULTS && self.faulted < all {
                 // A page asked for in one frame only is a stray pointer's
                 // more often than not (a burst of junk at a scene change took
-                // 5,700 pages in ten seconds, run ph-fa1-faults); a structure
-                // a walker needs is asked for again every frame.
-                if confirm {
+                // 5,700 pages in ten seconds, run ph-fa1-faults).
+                if let Some(window) = confirm {
                     match self.waiting.get(&page) {
-                        Some(&f) if f != self.frame && self.frame.saturating_sub(f) <= CONFIRM => {
+                        Some(&f) if f != self.frame && self.frame.saturating_sub(f) <= window => {
                             self.waiting.remove(&page);
                         }
                         Some(&f) if f == self.frame => continue,
