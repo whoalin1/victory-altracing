@@ -2148,11 +2148,22 @@ impl DynamicBits {
     }
 }
 
+/// [`DYNAMIC`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA), unless
+/// `VICTORY_DYNAMIC_SLOTS` says otherwise: 541,247 title slots kept one to
+/// one. With 2^18, Jason's House's opening shot outside refused 13-22 % of
+/// the tables it asked for (each a draw or dispatch dropped), and the shot
+/// came up washed out white or cold blue in seven starts of nine, right in
+/// the two that refused least (runs ph-r3, ph-r4 against ph-d3 .. ph-long-1).
+/// With this many, four starts refused none, and none of them wrote or read
+/// a title slot past the 541,247 ([`HostHeap::mirror`] says so once if one
+/// does: ph-v1, -v2, -v3, -A).
+const DYNAMIC_CAPPED: u32 = 7 << 16;
+
 fn parse_dynamic_slots(count: u32, null: u32, asked: Option<u32>) -> u32 {
     if null < PORTABLE_VIEWS {
         return match asked {
             Some(asked) => asked.clamp(DYNAMIC, (null / 2).max(DYNAMIC)),
-            None => DYNAMIC,
+            None => DYNAMIC_CAPPED,
         };
     }
     let most = asked.unwrap_or(DYNAMIC << 2);
@@ -2181,7 +2192,7 @@ mod dynamic_bits_tests {
     #[test]
     fn dynamic_slots_on_capped_1m_heap() {
         let null = PORTABLE_VIEWS - 1;
-        assert_eq!(parse_dynamic_slots(1_245_184, null, None), DYNAMIC);
+        assert_eq!(parse_dynamic_slots(1_245_184, null, None), DYNAMIC_CAPPED);
         assert_eq!(parse_dynamic_slots(1_245_184, null, Some(300_000)), 300_000);
         assert_eq!(parse_dynamic_slots(1_245_184, null, Some(900_000)), null / 2);
         assert_eq!(parse_dynamic_slots(1_245_184, null, Some(1024)), DYNAMIC);
