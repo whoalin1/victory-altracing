@@ -729,9 +729,12 @@ pub(crate) extern "system" fn create_loose_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // `VICTORY_LOOSE_COMPUTE=0`: as before, the title goes without these pipelines.
+    // Off unless `VICTORY_LOOSE_COMPUTE=1`: as before, the title goes without these
+    // pipelines. On, the frame of Jason's House is flat grey from the first world frame
+    // (run ph-prs-1: the HUD alone over one colour; ph-bisect-noloose with it off draws the
+    // scene): one of the pipelines that translate writes what it should not.
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_COMPUTE").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_COMPUTE").is_some_and(|v| v == "1")) {
         return E_NOTIMPL;
     }
     // SAFETY: the title passes a description (null is tolerated); its pairs

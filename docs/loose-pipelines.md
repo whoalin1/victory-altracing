@@ -18,7 +18,7 @@ Five pairs: registers (0x1c bytes), hash (0x14), GFX10 code, program metadata, t
 the registers again. They are the entries of an `FSPX` part, kinds 0, 1, 6 and 7
 (`victory_shader::native::fspx_program` documents them), so `create_loose_compute`
 puts them into one, in a container with one `ACCC` part, and the pipeline goes on
-as any other. `VICTORY_LOOSE_COMPUTE=0` goes back to answering `E_NOTIMPL`.
+as any other. They are made only with `VICTORY_LOOSE_COMPUTE=1`; by default the method still answers `E_NOTIMPL` (on, the frame of Jason's House on an RTX 4070 SUPER is flat grey from the first world frame: one of them writes what it should not).
 
 Seen in 600 dumps: every one reads. Their metadata has root constants (resource
 type 2, root type 0, 4 dwords at `b500`...) which `fspx_program` had no place for;
