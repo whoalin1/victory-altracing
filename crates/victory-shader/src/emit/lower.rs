@@ -96,18 +96,18 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Their lanes past the count must not run (they count the lanes of a wave
-/// and store). Not where a group barrier would wait for lanes that left. Where
-/// two host waves of 32 stand for a console wave (they exchange, which takes
-/// all lanes) the lanes past the count stay and are left out of memory, EXEC's
-/// ballots and the wave's reductions instead (`Lower::partial_active`).
+/// and store). Where nothing keeps the group's threads together they leave at
+/// entry. Where a group barrier waits for them, two host waves of 32 stand for
+/// a console wave (they exchange, which takes all lanes), or a loop goes back
+/// to the entry block, the lanes past the count stay and are left out of
+/// memory, LDS, ray-box tests, EXEC's ballots and the wave's reductions instead
+/// (`Lower::partial_active`; after trustno1-coder/VIctory-NVIDIA#403, from
+/// fxceless/victory-fork 1170216).
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
     };
-    cs.threads[0] > 1
-        && cs.threads[1..] == [1, 1]
-        && crate::spill::is_spilled(parts.native)
-        && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    cs.threads[0] > 1 && cs.threads[1..] == [1, 1] && crate::spill::is_spilled(parts.native)
 }
 
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
@@ -611,7 +611,8 @@ fn lane_uniform(
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let ops: Vec<Operand> = match &inst.fields {
+            // (after trustno1-coder/VIctory-NVIDIA#403, from fxceless/victory-fork 1320dfd)
+            let alike = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
@@ -619,33 +620,49 @@ fn lane_uniform(
                         && !name.starts_with("v_cmpx")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    v.src.iter().all(|op| match *op {
+                        Operand::Vector { reg, dwords } => {
+                            // every dword of the operand the instruction reads (not the old value
+                            // of a higher-numbered destination register that IR keeps for guards).
+                            // A relative move reads the register `M0` past this one, and a
+                            // swap or a relative store keeps or moves old values: for those
+                            // every register read from this one on counts, as before.
+                            let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
+                            let end = reg.saturating_add(dwords);
+                            let read: Vec<Value> = inst
+                                .reads
+                                .iter()
+                                .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && (whole || x < end)))
+                                .map(|r| r.1)
+                                .collect();
+                            !read.is_empty() && read.iter().all(|x| same.contains(x))
+                        }
+                        // a scalar is one value; a lane mask is not, unless a compare of such values made it
+                        Operand::Scalar { code, dwords } if code != NULL => {
+                            (code..code.saturating_add(dwords)).all(|c| {
+                                inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                            })
+                        }
+                        _ => true,
+                    })
                 }
                 Fields::Ds {
-                    addr: Some(Operand::Vector { reg, dwords: 1 }),
+                    addr: Some(Operand::Vector { reg, .. }),
                     gds: false,
                     ..
-                } if ordered_lds && name == "ds_read_b32" && !unstable.contains(&(b, i)) => {
-                    if inst.read(Reg::V(*reg)).is_some_and(|a| same.contains(&a)) {
-                        same.extend(inst.writes.iter().map(|w| w.1));
-                    }
-                    continue;
+                } if ordered_lds
+                    && name.starts_with("ds_read")
+                    && !name.contains("_d16")
+                    && !name.contains("addtid")
+                    && !unstable.contains(&(b, i)) =>
+                {
+                    // An unguarded ordered LDS read from a wave-uniform address gives the same
+                    // value in every arriving lane. `_d16` forms preserve the other half of the
+                    // destination register and `addtid` adds the lane index, so both are left out.
+                    inst.read(Reg::V(*reg)).is_some_and(|x| same.contains(&x))
                 }
-                _ => continue,
+                _ => false,
             };
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
@@ -2740,9 +2757,20 @@ impl<'a> Lower<'a> {
             let all = self.s.m.cmp(original, pred::EQ, limit, zero);
             let inside = self.s.m.cmp(original, pred::IULT, x, limit);
             let runs = self.s.m.bin(original, Bin::Or, all, inside);
-            if self.halves.is_some() || self.exchange.is_some() {
-                // A console wave in two host waves exchanges through group
-                // barriers, which every thread must reach: the threads stay.
+            // A console wave in two host waves exchanges through group barriers, and the
+            // title's own barriers wait for every thread of the group: the threads stay
+            // (as where a loop goes back to the entry block, which cannot be split).
+            let barrier = p.blocks.iter().enumerate().any(|(b, blk)| {
+                !self.no_barrier.contains(&b) && blk.insts.iter().any(|i| i.name() == "s_barrier")
+            });
+            let entry_loops = !p.blocks[crate::ir::reverse_postorder(&p.blocks)[0]].preds.is_empty();
+            if self.halves.is_some()
+                || self.exchange.is_some()
+                || self.ticket.is_some()
+                || self.split_lds
+                || barrier
+                || entry_loops
+            {
                 self.partial_active = Some(runs);
             } else {
                 let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
