@@ -126,10 +126,19 @@ fn faults_all() -> usize {
 const CONFIRM: u64 = 16;
 
 /// Whether a page from the faults is taken only once it was asked for in a
-/// second frame (`VICTORY_BVH_FAULTS_CONFIRM=0`: at the first).
+/// second frame (`VICTORY_BVH_FAULTS_CONFIRM=1`; unset: at the first).
+/// Asked for again, about half the starts of Jason's House kept the bedroom
+/// without bounced light for the whole session (runs ph-r4, ph-v3, ph-A,
+/// ph-d4: Jason a silhouette, the screen probes' radiance black); taken at
+/// the first, three starts in three were lit (ph-c0a..c). Pages a walker or
+/// the builder asks for in one frame only (memory a ring of uploads moves
+/// through, structures read once) were never taken. With every submission
+/// run before the title goes on (`VICTORY_LATE_WAIT=0`) few strays are left:
+/// 2,100-4,100 pages taken in a start's first four minutes, most in the
+/// first two.
 fn faults_confirm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULTS_CONFIRM").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAULTS_CONFIRM").is_some_and(|v| v == "1"))
 }
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
