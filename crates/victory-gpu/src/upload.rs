@@ -73,9 +73,11 @@ fn gap(ends: &[usize], n: usize) -> Option<usize> {
 }
 
 /// Pieces of address space in [4 GiB, 2^37), [`EARLY_PIECE`] each, reserved
-/// at the start (`VICTORY_LOW_EARLY_MB`, 3,200 with the structure
-/// builder, else 0). [`reserve`] commits a whole one for a request of that
-/// size (an arena of memory by address) before it looks for room.
+/// at the start (`VICTORY_LOW_EARLY_MB`, 0 by default so the title's own
+/// `[4 GiB, 2^37)` pools and arenas land at their natural places without
+/// stray 0x10000/low-page misses; set e.g. `3200` to pre-reserve early).
+/// [`reserve`] commits a whole one for a request of that size (an arena of
+/// memory by address) before it looks for room.
 ///
 /// By the time the builder runs, the title's mappings and ours fill that
 /// range: no 64 MiB gap was left after 19 of the builder's arenas (RTX 4090,
@@ -97,11 +99,10 @@ pub(crate) fn reserve_early() {
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
         let mb = std::env::var("VICTORY_LOW_EARLY_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(if builder { 3200 } else { 0 });
+            .unwrap_or(0);
         let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..(mb << 20) / EARLY_PIECE {
             let mut requirements = MEM_ADDRESS_REQUIREMENTS {
